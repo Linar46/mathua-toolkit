@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.linar46.mathua-toolkit",
+  "name": "Mathua.com Automated Solver + Learn Button",
+  "version": "1.0.0",
+  "author": "Linar Sato",
+  "license": "MIT",
+  "description": "Mathua.com practice solver plus a Learn button for every topic, including mastered ones. Includes a Brave/Chrome extension; install it at brave://extensions -> Developer mode -> Load unpacked -> this plugin's browser-extension folder, then reload Mathua.com/domains.",
+  "kinds": ["service"],
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}

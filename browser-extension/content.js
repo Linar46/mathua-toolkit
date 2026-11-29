@@ -1,0 +1,202 @@
+/*
+ * Mathua Always Learn
+ *
+ * The domains page only renders a "Learn" button for available/in-progress
+ * topics; mastered topics get "Review" and locked topics get "View prerequisite
+ * path". This content script adds a Learn link to every topic row, regardless
+ * of state.
+ *
+ * It learns the currently open domain from the page's own API request (visible
+ * through the Performance API), then maps each rendered row to its concept id
+ * from that domain's topic list. Rows are re-scanned on DOM mutations, so the
+ * buttons survive client-side navigation and React re-renders.
+ */
+(() => {
+  'use strict'
+
+  const STATE_LABELS = new Set([
+    'mastered',
+    'due for review',
+    'in progress',
+    'available',
+    'upcoming',
+    'locked',
+  ])
+  const DETAIL_RE = /\/api\/curriculum\/domains\/([^/?#]+)/
+
+  let detail = null
+  let detailUrl = ''
+  let loading = false
+  let scheduled = false
+
+
+  function latestDetailUrl() {
+    let entries = []
+    try {
+      entries = performance.getEntriesByType('resource')
+    } catch {
+      return ''
+    }
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const name = entries[i] && entries[i].name
+      if (name && DETAIL_RE.test(name)) {
+        return name.split('?')[0].split('#')[0]
+      }
+    }
+    return ''
+  }
+
+  async function loadDetail() {
+    const url = latestDetailUrl()
+    if (!url || url === detailUrl || loading) return
+    loading = true
+    try {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      })
+      if (!res.ok) return
+      const data = await res.json()
+      if (data && Array.isArray(data.topics)) {
+        detail = data
+        detailUrl = url
+      }
+    } catch {
+      // Leave detailUrl unset so the next scan retries.
+    } finally {
+      loading = false
+      schedule()
+    }
+  }
+
+  function rowInfo(li) {
+    if (!li || li.tagName !== 'LI') return null
+    const flex = li.firstElementChild
+    if (!flex || !flex.classList || !flex.classList.contains('flex')) return null
+    const textWrap = flex.firstElementChild
+    if (!textWrap || !textWrap.children || textWrap.children.length < 2) return null
+    const titleEl = textWrap.children[0]
+    const stateEl = textWrap.children[1]
+    if (!titleEl || !stateEl) return null
+    const state = (stateEl.textContent || '').trim().toLowerCase()
+    if (!STATE_LABELS.has(state)) return null
+    return {
+      flex,
+      title: (titleEl.textContent || '').trim(),
+      state,
+    }
+  }
+
+  function topicRows() {
+    const out = []
+    for (const li of document.querySelectorAll('li')) {
+      if (rowInfo(li)) out.push(li)
+    }
+    return out
+  }
+
+  function hasExistingLearn(flex) {
+    for (const button of flex.querySelectorAll('button')) {
+      const text = (button.textContent || '').trim().toLowerCase()
+      if (text === 'learn' || text === 'checking…' || text === 'checking...') return true
+    }
+    return false
+  }
+
+  function findTopic(li, title) {
+    if (!detail || !Array.isArray(detail.topics)) return null
+    const exact = detail.topics.filter(
+      (topic) => (topic.title || '').trim() === title,
+    )
+    if (exact.length === 1) return exact[0]
+    // Duplicate titles (or a title that was re-rendered with different
+    // whitespace) fall back to the row's position in the same list.
+    const rows = topicRows()
+    const index = rows.indexOf(li)
+    if (index >= 0) {
+      const byIndex = detail.topics[index]
+      if (byIndex && (byIndex.title || '').trim() === title) return byIndex
+    }
+    return null
+  }
+
+  function addLearn(li) {
+    const info = rowInfo(li)
+    if (!info) return
+    const { flex, title } = info
+    if (flex.querySelector('[data-mathua-learn]')) return
+    // Do not duplicate the button the page already renders for available topics.
+    if (hasExistingLearn(flex)) return
+
+    const topic = findTopic(li, title)
+    if (!topic || !topic.conceptId) return
+
+    const link = document.createElement('a')
+    link.href = '/learn?concept=' + encodeURIComponent(topic.conceptId)
+    link.textContent = 'Learn'
+    link.title = 'Open this topic in Learn mode'
+    link.setAttribute('data-mathua-learn', '1')
+    link.className =
+      'mathua-ext-learn w-full sm:w-auto shrink-0 border border-mathua-blue text-mathua-blue hover:bg-mathua-blue-faint px-4 py-2 font-mono text-[11px] min-h-[36px] inline-flex items-center justify-center'
+
+    const control = Array.from(flex.children).find(
+      (el) => el.tagName === 'A' || el.tagName === 'BUTTON',
+    )
+    flex.insertBefore(link, control || null)
+  }
+
+  function onDomainsPage() {
+    return (
+      location.pathname === '/domains' ||
+      location.pathname.startsWith('/domains/')
+    )
+  }
+
+  function scan() {
+    if (!onDomainsPage()) return
+    if (!detail) {
+      void loadDetail()
+      return
+    }
+    for (const li of topicRows()) addLearn(li)
+  }
+
+  function schedule() {
+    if (scheduled) return
+    scheduled = true
+    requestAnimationFrame(() => {
+      scheduled = false
+      scan()
+    })
+  }
+
+  function boot() {
+    const style = document.createElement('style')
+    style.textContent =
+      '.mathua-ext-learn{text-decoration:none!important}' +
+      '.mathua-ext-learn:hover{text-decoration:none!important}'
+    document.documentElement.appendChild(style)
+
+    const observer = new MutationObserver(() => {
+      schedule()
+      void loadDetail()
+    })
+    observer.observe(document.documentElement, { childList: true, subtree: true })
+
+    // The page's own API request may have happened before this script ran, and
+    // client-side domain switches do not fire a navigation event. Poll gently.
+    setInterval(() => {
+      void loadDetail()
+      schedule()
+    }, 1000)
+
+    schedule()
+    void loadDetail()
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true })
+  } else {
+    boot()
+  }
+})()
