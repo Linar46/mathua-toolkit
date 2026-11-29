@@ -95,12 +95,42 @@
     return out
   }
 
-  function hasExistingLearn(flex) {
+  function nativeLearnButtons(flex) {
+    const out = []
     for (const button of flex.querySelectorAll('button')) {
       const text = (button.textContent || '').trim().toLowerCase()
-      if (text === 'learn' || text === 'checking…' || text === 'checking...') return true
+      if (text === 'learn' || text === 'checking…' || text === 'checking...') {
+        out.push(button)
+      }
     }
-    return false
+    return out
+  }
+
+  function hasExistingLearn(flex) {
+    return nativeLearnButtons(flex).length > 0
+  }
+
+  // The site's own Learn button runs the client-side eligibility check and
+  // navigates in the current tab. Keep the check out of the way and open the
+  // same destination in a new tab instead.
+  function openNativeLearnInNewTab(flex, conceptId) {
+    for (const button of nativeLearnButtons(flex)) {
+      if (button.dataset.mathuaNewTab === '1') continue
+      button.dataset.mathuaNewTab = '1'
+      button.addEventListener(
+        'click',
+        (event) => {
+          event.preventDefault()
+          event.stopImmediatePropagation()
+          window.open(
+            '/learn?concept=' + encodeURIComponent(conceptId),
+            '_blank',
+            'noopener,noreferrer',
+          )
+        },
+        true,
+      )
+    }
   }
 
   function findTopic(li, title) {
@@ -125,16 +155,23 @@
     if (!info) return
     const { flex, title } = info
     if (flex.querySelector('[data-mathua-learn]')) return
-    // Do not duplicate the button the page already renders for available topics.
-    if (hasExistingLearn(flex)) return
 
     const topic = findTopic(li, title)
     if (!topic || !topic.conceptId) return
 
+    // Available/in-progress rows already have a Learn button; make it open a
+    // new tab rather than adding a duplicate.
+    if (hasExistingLearn(flex)) {
+      openNativeLearnInNewTab(flex, topic.conceptId)
+      return
+    }
+
     const link = document.createElement('a')
     link.href = '/learn?concept=' + encodeURIComponent(topic.conceptId)
     link.textContent = 'Learn'
-    link.title = 'Open this topic in Learn mode'
+    link.title = 'Open this topic in Learn mode in a new tab'
+    link.target = '_blank'
+    link.rel = 'noopener noreferrer'
     link.setAttribute('data-mathua-learn', '1')
     link.className =
       'mathua-ext-learn w-full sm:w-auto shrink-0 border border-mathua-blue text-mathua-blue hover:bg-mathua-blue-faint px-4 py-2 font-mono text-[11px] min-h-[36px] inline-flex items-center justify-center'

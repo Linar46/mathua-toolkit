@@ -41,11 +41,13 @@ files first if you like.
    ```
 6. Open or reload **`https://mathua.com/domains`**.
 
-Every topic row now has a **Learn** link. Mastered rows keep their **Review**
-button and gain **Learn**; locked rows keep **View prerequisite path** and gain
-**Learn**. The link goes to `/learn?concept=<id>`, so a mastered topic opens its
-lesson in Learn mode, and a locked topic opens the prerequisite explanation
-(Mathua still enforces its server-side prerequisite gate).
+Every topic row now has a **Learn** link, and every Learn button — including
+the site's native one on available topics — opens the topic in a **new tab**.
+Mastered rows keep their **Review** button and gain **Learn**; locked rows keep
+**View prerequisite path** and gain **Learn**. The link goes to
+`/learn?concept=<id>`, so a mastered topic opens its lesson in Learn mode, and a
+locked topic opens the prerequisite explanation (Mathua still enforces its
+server-side prerequisite gate).
 
 To remove the extension later, return to `brave://extensions` and remove
 **Mathua.com Learn Button**.
