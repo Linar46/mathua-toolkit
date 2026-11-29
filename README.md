@@ -16,19 +16,30 @@ installer. Nothing runs in your shell until you start the CLI.
 
 ## Install the Learn Button extension
 
-The extension is bundled in `browser-extension/`. Install it manually so you can
-review the permissions first:
+The extension is bundled in `browser-extension/`. Its Chrome manifest is stored
+as `manifest.chrome.json` so the plugin repository has exactly one Omarchy
+`manifest.json`; make a loadable copy with the steps below. Review the extension
+files first if you like.
 
-1. Open **`brave://extensions`** in Brave or Brave Origin.
-2. Turn on **Developer mode** (top-right).
-3. Click **Load unpacked**.
-4. Select:
-   ```text
-   ~/.config/omarchy/plugins/io.github.linar46.mathua-toolkit/browser-extension
+1. Copy the extension into a normal folder and give its manifest the name Brave
+   expects:
+
+   ```bash
+   mkdir -p ~/.local/share/mathua-learn-button
+   cp -r ~/.config/omarchy/plugins/io.github.linar46.mathua-toolkit/browser-extension/. \
+     ~/.local/share/mathua-learn-button/
+   mv ~/.local/share/mathua-learn-button/manifest.chrome.json \
+     ~/.local/share/mathua-learn-button/manifest.json
    ```
-   (If you are testing from a checkout instead of an installed plugin, select
-   the `browser-extension` folder in that checkout.)
-5. Open or reload **`https://mathua.com/domains`**.
+
+2. Open **`brave://extensions`** in Brave or Brave Origin.
+3. Turn on **Developer mode** (top-right).
+4. Click **Load unpacked**.
+5. Select:
+   ```text
+   ~/.local/share/mathua-learn-button
+   ```
+6. Open or reload **`https://mathua.com/domains`**.
 
 Every topic row now has a **Learn** link. Mastered rows keep their **Review**
 button and gain **Learn**; locked rows keep **View prerequisite path** and gain
@@ -131,6 +142,7 @@ network destination.
 ```bash
 # 1. remove the extension
 #    brave://extensions -> Mathua.com Learn Button -> Remove
+rm -rf ~/.local/share/mathua-learn-button
 
 # 2. remove the plugin
 omarchy plugin remove io.github.linar46.mathua-toolkit
