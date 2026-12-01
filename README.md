@@ -135,9 +135,10 @@ or decaying (a decaying concept still counts as mastered), respects Mathua's
 rate limit, and reuses only the normal `/api/graph`, `/api/progress` and
 `/api/study/answer` endpoints. It never asks the server for a locked topic.
 
-The token is read from `~/.config/mathua/token` (or `--token` / `MATHUA_TOKEN`)
-and is only sent to `https://mathua.com`. There is no telemetry and no other
-network destination.
+The token is read only from `~/.config/mathua/token` (mode `0600`), never from
+the command line or an environment variable. It is only sent to
+`https://mathua.com`; the HTTP client refuses redirects and caps every response
+body at 8 MiB. There is no telemetry and no other network destination.
 
 ## Removal
 

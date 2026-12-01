@@ -10,8 +10,9 @@ evidence window is filled with correct attempts. It respects Mathua's rate
 limit and walks the prerequisite graph so it never asks the server for a locked
 topic.
 
-The token is read from ~/.config/mathua/token (or --token / MATHUA_TOKEN) and is
-only ever sent to https://mathua.com.
+The token is read only from the private file ~/.config/mathua/token (mode 0600)
+and is only ever sent to https://mathua.com. There is no token command-line
+argument, so it cannot appear in the process list.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -41,6 +43,9 @@ PROBE_ANSWER = "__mathua_solver_probe__"
 DEFAULT_DOMAINS = ("arithmetic", "fractions", "prealgebra", "algebra")
 RATE = 5.4
 BURST = 12.0
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+MAX_ERROR_BYTES = 64 * 1024
+MAX_TOKEN_BYTES = 8 * 1024
 
 _lock = threading.Lock()
 _tokens = BURST
@@ -49,9 +54,35 @@ _last = time.time()
 
 class ApiError(RuntimeError):
     def __init__(self, status: int, body: str):
-        super().__init__(f"HTTP {status}: {body[:300]}")
+        message = body if status == 0 else f"HTTP {status}: {body[:300]}"
+        super().__init__(message)
         self.status = status
         self.body = body
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects so the bearer token never follows a cross-origin hop."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def checked_url(path: str) -> str:
+    if not path.startswith("/api/"):
+        raise ValueError("refusing non-API path")
+    if any(segment == ".." for segment in path.split("?", 1)[0].split("/")):
+        raise ValueError("refusing parent path segment")
+    url = BASE + path
+    parsed = urllib.parse.urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "mathua.com"
+        or parsed.port not in (None, 443)
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ValueError(f"refusing URL outside https://mathua.com: {url}")
+    return url
 
 
 def _take_token() -> None:
@@ -74,23 +105,31 @@ def request(path: str, token: str, payload: dict | None = None) -> dict:
     if payload is not None:
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
+    url = checked_url(path)
     req = urllib.request.Request(
-        BASE + path,
+        url,
         data=data,
         headers=headers,
         method="POST" if payload is not None else "GET",
     )
+    opener = urllib.request.build_opener(NoRedirect)
     for attempt in range(7):
         _take_token()
         try:
-            with urllib.request.urlopen(req, timeout=60) as res:
-                return json.load(res)
+            with opener.open(req, timeout=60) as res:
+                raw = res.read(MAX_RESPONSE_BYTES + 1)
+                if len(raw) > MAX_RESPONSE_BYTES:
+                    raise ApiError(0, "response body exceeds the size limit")
+                return json.loads(raw)
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")
+            raw = exc.read(MAX_ERROR_BYTES + 1)
+            body = raw[:MAX_ERROR_BYTES].decode("utf-8", "replace")
             if exc.code in (429, 500, 502, 503, 504) and attempt < 6:
                 time.sleep(1.5 + attempt * 1.2)
                 continue
             raise ApiError(exc.code, body) from exc
+        except ApiError:
+            raise
         except Exception:
             if attempt < 6:
                 time.sleep(1.0 + attempt)
@@ -99,24 +138,41 @@ def request(path: str, token: str, payload: dict | None = None) -> dict:
     raise RuntimeError("request retry loop exhausted")
 
 
-def read_token(cli_token: str | None) -> str:
-    if cli_token:
-        return cli_token.strip()
-    env = os.environ.get("MATHUA_TOKEN", "").strip()
-    if env:
-        return env
+def read_token() -> str:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        return TOKEN_FILE.read_text().strip()
+        fd = os.open(TOKEN_FILE, flags)
     except FileNotFoundError:
         raise SystemExit(
             "No Mathua token found.\n"
-            "Run: mathua_solve.py setup\n"
-            "or pass --token / set MATHUA_TOKEN."
+            "Run: mathua_solve.py setup"
         )
+    except OSError as exc:
+        raise SystemExit(f"Cannot open {TOKEN_FILE}: {exc}")
+    try:
+        info = os.fstat(fd)
+        if info.st_mode & 0o077:
+            raise SystemExit(
+                f"{TOKEN_FILE} is accessible by other users; run: chmod 600 {TOKEN_FILE}"
+            )
+        raw = os.read(fd, MAX_TOKEN_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > MAX_TOKEN_BYTES:
+        raise SystemExit("token file is unexpectedly large")
+    token = raw.decode("utf-8", "replace").strip()
+    if not token:
+        raise SystemExit("token file is empty")
+    return token
 
 
 def write_token(token: str) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if CONFIG_DIR.is_symlink():
+        raise SystemExit(f"refusing symlinked config directory: {CONFIG_DIR}")
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(CONFIG_DIR, 0o700)
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -142,7 +198,7 @@ def student_id_from_token(token: str) -> str:
 
 
 def get_progress(token: str, sid: str) -> dict:
-    return request("/api/progress/" + sid, token)
+    return request("/api/progress/" + urllib.parse.quote(sid, safe=""), token)
 
 
 def get_graph(token: str) -> dict:
@@ -192,7 +248,7 @@ def solve_concept(token: str, sid: str, concept: str) -> bool:
     for round_no in range(1, 4):
         try:
             practice = request(
-                f"/api/lessons/{concept}/practice?count=1&difficulty=0.8",
+                f"/api/lessons/{urllib.parse.quote(concept, safe='')}/practice?count=1&difficulty=0.8",
                 token,
             )
         except ApiError as exc:
@@ -272,7 +328,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    token = read_token(args.token)
+    token = read_token()
     sid = student_id_from_token(token)
     me = request("/api/auth/me", token)
     progress = get_progress(token, sid)
@@ -282,7 +338,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     print(f"Mastered concepts: {mastered}" + (f" ({decaying} due for review)" if decaying else ""))
     for domain in DEFAULT_DOMAINS:
         try:
-            data = request(f"/api/curriculum/domains/{domain}", token)
+            data = request(f"/api/curriculum/domains/{urllib.parse.quote(domain, safe='')}", token)
         except ApiError as exc:
             print(f"  {domain}: {exc}")
             continue
@@ -297,7 +353,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_domains(args: argparse.Namespace) -> int:
-    token = read_token(args.token)
+    token = read_token()
     data = request("/api/curriculum/domains", token)
     rows = data.get("domains", [])
     rows.sort(key=lambda row: row.get("id", ""))
@@ -316,7 +372,7 @@ def cmd_domains(args: argparse.Namespace) -> int:
 
 
 def cmd_solve(args: argparse.Namespace) -> int:
-    token = read_token(args.token)
+    token = read_token()
     sid = student_id_from_token(token)
     for concept in args.concepts:
         print(concept)
@@ -325,7 +381,7 @@ def cmd_solve(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    token = read_token(args.token)
+    token = read_token()
     sid = student_id_from_token(token)
     graph = get_graph(token)
     nodes = {node["id"]: node for node in graph["nodes"]}
@@ -407,7 +463,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--token", help="Mathua bearer token (otherwise config/env)")
     sub = parser.add_subparsers(dest="command", required=True)
 
     setup = sub.add_parser("setup", help="save a Mathua token to ~/.config/mathua/token")
