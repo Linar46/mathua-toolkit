@@ -39,9 +39,19 @@
     }
     for (let i = entries.length - 1; i >= 0; i--) {
       const name = entries[i] && entries[i].name
-      if (name && DETAIL_RE.test(name)) {
-        return name.split('?')[0].split('#')[0]
+      if (!name) continue
+      let parsed
+      try {
+        parsed = new URL(name)
+      } catch {
+        continue
       }
+      // Only reuse the page's own API request. A resource loaded from another
+      // origin must never be refetched, even if its path happens to match.
+      if (parsed.origin !== location.origin) continue
+      if (parsed.protocol !== 'https:') continue
+      if (!DETAIL_RE.test(parsed.pathname)) continue
+      return parsed.origin + parsed.pathname
     }
     return ''
   }

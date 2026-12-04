@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.linar46.mathua-toolkit",
   "name": "Mathua.com Automated Solver + Learn Button",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "author": "Linar Sato",
   "license": "MIT",
   "description": "Mathua.com practice solver + Learn button for every topic, including mastered ones. Extension: copy browser-extension to ~/.local/share/mathua-learn-button, rename manifest.chrome.json to manifest.json, then brave://extensions -> Developer mode -> Load unpacked. Token: on mathua.com open DevTools -> Application -> Local Storage, copy mathua_token, then run `mathua-solve setup`.",
