@@ -24,6 +24,7 @@ import json
 import os
 import stat
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -184,7 +185,8 @@ def read_token() -> str:
 
 
 def write_token(token: str) -> None:
-    if len(token.encode()) > MAX_TOKEN_BYTES:
+    payload = token.encode()
+    if len(payload) > MAX_TOKEN_BYTES:
         raise SystemExit("token is unexpectedly large")
     if CONFIG_DIR.is_symlink():
         raise SystemExit(f"refusing symlinked config directory: {CONFIG_DIR}")
@@ -200,19 +202,37 @@ def write_token(token: str) -> None:
     if before is not None and not stat.S_ISREG(before.st_mode):
         raise SystemExit(f"refusing to write token to a nonregular file: {TOKEN_FILE}")
 
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    for name in ("O_NOFOLLOW", "O_NONBLOCK"):
-        if hasattr(os, name):
-            flags |= getattr(os, name)
-    fd = os.open(TOKEN_FILE, flags, 0o600)
+    # Write to a private file in the same directory, then rename it over the
+    # old token. A crash or short write leaves the previous working token in
+    # place rather than truncating it first.
+    fd, temp_name = tempfile.mkstemp(prefix=".token-", dir=str(CONFIG_DIR))
+    temp_path = Path(temp_name)
+    closed = False
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            raise SystemExit(f"refusing to write token to a nonregular file: {TOKEN_FILE}")
-        os.write(fd, token.encode())
         os.fchmod(fd, 0o600)
-    finally:
+        offset = 0
+        while offset < len(payload):
+            try:
+                written = os.write(fd, payload[offset:])
+            except InterruptedError:
+                continue
+            if written <= 0:
+                raise OSError("short write while saving token")
+            offset += written
+        os.fsync(fd)
         os.close(fd)
+        closed = True
+        os.replace(temp_path, TOKEN_FILE)
+    finally:
+        if not closed:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def student_id_from_token(token: str) -> str:
