@@ -20,16 +20,17 @@ from __future__ import annotations
 import argparse
 import base64
 import getpass
+import http.client
 import json
 import os
+import socket
+import ssl
 import stat
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -63,13 +64,6 @@ class ApiError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.body = body
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects so the bearer token never follows a cross-origin hop."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def checked_url(path: str) -> str:
@@ -146,6 +140,19 @@ def _sleep_with_deadline(deadline: float, seconds: float) -> None:
     time.sleep(min(seconds, remaining))
 
 
+def _watchdog(conn, deadline: float, stop: threading.Event) -> None:
+    """Shut the connection down at the deadline, including during headers."""
+    while not stop.wait(0.2):
+        if time.monotonic() >= deadline:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            return
+
+
 def request(path: str, token: str, payload: dict | None = None) -> dict:
     headers = {"User-Agent": USER_AGENT, "Authorization": "Bearer " + token}
     data = None
@@ -153,7 +160,8 @@ def request(path: str, token: str, payload: dict | None = None) -> dict:
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
     url = checked_url(path)
-    opener = urllib.request.build_opener(NoRedirect)
+    parsed = urllib.parse.urlsplit(url)
+    target = parsed.path + (("?" + parsed.query) if parsed.query else "")
     deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
     for attempt in range(7):
         if _remaining(deadline) <= 0:
@@ -161,30 +169,40 @@ def request(path: str, token: str, payload: dict | None = None) -> dict:
         _take_token()
         if _remaining(deadline) <= 0:
             raise ApiError(0, "request deadline exceeded")
-        req = urllib.request.Request(
-            url,
-            data=data,
-            headers=headers,
-            method="POST" if payload is not None else "GET",
+
+        conn = http.client.HTTPSConnection(
+            "mathua.com",
+            443,
+            timeout=max(1.0, min(30.0, _remaining(deadline))),
+            context=ssl.create_default_context(),
         )
+        stop = threading.Event()
+        watchdog = threading.Thread(
+            target=_watchdog, args=(conn, deadline, stop), daemon=True
+        )
+        watchdog.start()
         try:
-            attempt_timeout = max(1.0, min(60.0, _remaining(deadline)))
-            with opener.open(req, timeout=attempt_timeout) as res:
-                raw = _read_bounded(res, deadline, MAX_RESPONSE_BYTES)
-                return json.loads(raw)
-        except urllib.error.HTTPError as exc:
-            body = ""
-            try:
-                raw = _read_bounded(exc, deadline, MAX_ERROR_BYTES)
-                body = raw[:MAX_ERROR_BYTES].decode("utf-8", "replace")
-            except ApiError:
-                raise
-            except Exception:
-                pass
-            if exc.code in (429, 500, 502, 503, 504) and attempt < 6:
-                _sleep_with_deadline(deadline, 1.5 + attempt * 1.2)
-                continue
-            raise ApiError(exc.code, body) from exc
+            conn.request(
+                "POST" if payload is not None else "GET",
+                target,
+                body=data,
+                headers=headers,
+            )
+            res = conn.getresponse()
+            if 300 <= res.status < 400:
+                body = _read_bounded(res, deadline, MAX_ERROR_BYTES)
+                raise ApiError(
+                    res.status, body[:MAX_ERROR_BYTES].decode("utf-8", "replace")
+                )
+            if res.status >= 400:
+                body = _read_bounded(res, deadline, MAX_ERROR_BYTES)
+                text = body[:MAX_ERROR_BYTES].decode("utf-8", "replace")
+                if res.status in (429, 500, 502, 503, 504) and attempt < 6:
+                    _sleep_with_deadline(deadline, 1.5 + attempt * 1.2)
+                    continue
+                raise ApiError(res.status, text)
+            raw = _read_bounded(res, deadline, MAX_RESPONSE_BYTES)
+            return json.loads(raw)
         except ApiError:
             raise
         except Exception:
@@ -192,6 +210,13 @@ def request(path: str, token: str, payload: dict | None = None) -> dict:
                 _sleep_with_deadline(deadline, 1.0 + attempt)
                 continue
             raise ApiError(0, "request deadline exceeded or connection failed")
+        finally:
+            stop.set()
+            watchdog.join(timeout=0.5)
+            try:
+                conn.close()
+            except Exception:
+                pass
     raise ApiError(0, "request deadline exceeded")
 
 
