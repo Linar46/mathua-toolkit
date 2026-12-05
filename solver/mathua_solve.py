@@ -48,6 +48,9 @@ BURST = 12.0
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_ERROR_BYTES = 64 * 1024
 MAX_TOKEN_BYTES = 8 * 1024
+REQUEST_DEADLINE_SECONDS = 90.0
+READ_CHUNK_BYTES = 64 * 1024
+READ_TIMEOUT_CAP = 10.0
 
 _lock = threading.Lock()
 _tokens = BURST
@@ -101,6 +104,48 @@ def _take_token() -> None:
         time.sleep(wait)
 
 
+def _remaining(deadline: float) -> float:
+    return deadline - time.monotonic()
+
+
+def _set_read_timeout(stream, deadline: float) -> None:
+    remaining = _remaining(deadline)
+    if remaining <= 0:
+        raise TimeoutError("request deadline exceeded")
+    try:
+        sock = stream.fp.raw._sock
+    except AttributeError:
+        return
+    if sock is not None and hasattr(sock, "settimeout"):
+        sock.settimeout(max(0.5, min(READ_TIMEOUT_CAP, remaining)))
+
+
+def _read_bounded(stream, deadline: float, max_bytes: int) -> bytes:
+    chunks = []
+    total = 0
+    # read1() returns as soon as some bytes are available instead of waiting
+    # for the full buffer or EOF, so a slow drip cannot keep resetting the
+    # socket timeout past the overall deadline.
+    reader = getattr(stream, "read1", None) or stream.read
+    while True:
+        _set_read_timeout(stream, deadline)
+        chunk = reader(READ_CHUNK_BYTES)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise ApiError(0, "response body exceeds the size limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _sleep_with_deadline(deadline: float, seconds: float) -> None:
+    remaining = _remaining(deadline)
+    if remaining <= 0:
+        raise ApiError(0, "request deadline exceeded")
+    time.sleep(min(seconds, remaining))
+
+
 def request(path: str, token: str, payload: dict | None = None) -> dict:
     headers = {"User-Agent": USER_AGENT, "Authorization": "Bearer " + token}
     data = None
@@ -108,36 +153,46 @@ def request(path: str, token: str, payload: dict | None = None) -> dict:
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
     url = checked_url(path)
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers=headers,
-        method="POST" if payload is not None else "GET",
-    )
     opener = urllib.request.build_opener(NoRedirect)
+    deadline = time.monotonic() + REQUEST_DEADLINE_SECONDS
     for attempt in range(7):
+        if _remaining(deadline) <= 0:
+            raise ApiError(0, "request deadline exceeded")
         _take_token()
+        if _remaining(deadline) <= 0:
+            raise ApiError(0, "request deadline exceeded")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers=headers,
+            method="POST" if payload is not None else "GET",
+        )
         try:
-            with opener.open(req, timeout=60) as res:
-                raw = res.read(MAX_RESPONSE_BYTES + 1)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    raise ApiError(0, "response body exceeds the size limit")
+            attempt_timeout = max(1.0, min(60.0, _remaining(deadline)))
+            with opener.open(req, timeout=attempt_timeout) as res:
+                raw = _read_bounded(res, deadline, MAX_RESPONSE_BYTES)
                 return json.loads(raw)
         except urllib.error.HTTPError as exc:
-            raw = exc.read(MAX_ERROR_BYTES + 1)
-            body = raw[:MAX_ERROR_BYTES].decode("utf-8", "replace")
+            body = ""
+            try:
+                raw = _read_bounded(exc, deadline, MAX_ERROR_BYTES)
+                body = raw[:MAX_ERROR_BYTES].decode("utf-8", "replace")
+            except ApiError:
+                raise
+            except Exception:
+                pass
             if exc.code in (429, 500, 502, 503, 504) and attempt < 6:
-                time.sleep(1.5 + attempt * 1.2)
+                _sleep_with_deadline(deadline, 1.5 + attempt * 1.2)
                 continue
             raise ApiError(exc.code, body) from exc
         except ApiError:
             raise
         except Exception:
-            if attempt < 6:
-                time.sleep(1.0 + attempt)
+            if attempt < 6 and _remaining(deadline) > 0:
+                _sleep_with_deadline(deadline, 1.0 + attempt)
                 continue
-            raise
-    raise RuntimeError("request retry loop exhausted")
+            raise ApiError(0, "request deadline exceeded or connection failed")
+    raise ApiError(0, "request deadline exceeded")
 
 
 def read_token() -> str:
