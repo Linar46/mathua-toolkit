@@ -28,6 +28,14 @@
   let detailUrl = ''
   let loading = false
   let scheduled = false
+  let retryUrl = ''
+  let retryAt = 0
+  let retryDelay = 2000
+  let retryCount = 0
+
+  const MAX_DETAIL_BYTES = 1024 * 1024
+  const MAX_DETAIL_ATTEMPTS = 3
+  const DETAIL_TIMEOUT_MS = 10000
 
 
   function latestDetailUrl() {
@@ -56,24 +64,78 @@
     return ''
   }
 
+  async function readBoundedJson(res) {
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      throw new Error('detail response has no body')
+    }
+    const reader = res.body.getReader()
+    const chunks = []
+    let total = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > MAX_DETAIL_BYTES) {
+          await reader.cancel().catch(() => {})
+          throw new Error('detail response is too large')
+        }
+        chunks.push(value)
+      }
+    } finally {
+      try { reader.releaseLock() } catch { /* already released */ }
+    }
+    const merged = new Uint8Array(total)
+    let offset = 0
+    for (const chunk of chunks) {
+      merged.set(chunk, offset)
+      offset += chunk.byteLength
+    }
+    return JSON.parse(new TextDecoder().decode(merged))
+  }
+
   async function loadDetail() {
     const url = latestDetailUrl()
     if (!url || url === detailUrl || loading) return
+    if (url !== retryUrl) {
+      retryUrl = url
+      retryAt = 0
+      retryDelay = 2000
+      retryCount = 0
+    }
+    if (retryCount >= MAX_DETAIL_ATTEMPTS || Date.now() < retryAt) return
     loading = true
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), DETAIL_TIMEOUT_MS)
     try {
       const res = await fetch(url, {
         credentials: 'same-origin',
         cache: 'no-store',
+        redirect: 'error',
+        signal: controller.signal,
       })
-      if (!res.ok) return
-      const data = await res.json()
-      if (data && Array.isArray(data.topics)) {
-        detail = data
-        detailUrl = url
+      if (!res.ok) throw new Error('detail HTTP ' + res.status)
+      const finalUrl = new URL(res.url)
+      if (finalUrl.origin !== location.origin || finalUrl.protocol !== 'https:') {
+        throw new Error('detail origin changed')
       }
+      const data = await readBoundedJson(res)
+      if (!data || !Array.isArray(data.topics)) {
+        throw new Error('invalid detail payload')
+      }
+      detail = data
+      detailUrl = url
+      retryAt = 0
+      retryDelay = 2000
+      retryCount = 0
     } catch {
-      // Leave detailUrl unset so the next scan retries.
+      // Back off instead of retrying on every mutation and interval tick, and
+      // stop after a small number of attempts for this URL.
+      retryCount += 1
+      retryAt = Date.now() + retryDelay
+      retryDelay = Math.min(retryDelay * 2, 60000)
     } finally {
+      clearTimeout(timer)
       loading = false
       schedule()
     }

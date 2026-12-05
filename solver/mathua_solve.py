@@ -22,6 +22,7 @@ import base64
 import getpass
 import json
 import os
+import stat
 import sys
 import threading
 import time
@@ -139,24 +140,38 @@ def request(path: str, token: str, payload: dict | None = None) -> dict:
 
 
 def read_token() -> str:
-    flags = os.O_RDONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    # Refuse FIFOs, devices and directories before open(2) can block. The
+    # fstat check after open closes the race where the path is swapped.
     try:
-        fd = os.open(TOKEN_FILE, flags)
+        before = os.stat(TOKEN_FILE, follow_symlinks=False)
     except FileNotFoundError:
         raise SystemExit(
             "No Mathua token found.\n"
             "Run: mathua_solve.py setup"
         )
     except OSError as exc:
+        raise SystemExit(f"Cannot inspect {TOKEN_FILE}: {exc}")
+    if not stat.S_ISREG(before.st_mode):
+        raise SystemExit(f"{TOKEN_FILE} is not a regular file")
+
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK"):
+        if hasattr(os, name):
+            flags |= getattr(os, name)
+    try:
+        fd = os.open(TOKEN_FILE, flags)
+    except OSError as exc:
         raise SystemExit(f"Cannot open {TOKEN_FILE}: {exc}")
     try:
         info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"{TOKEN_FILE} is not a regular file")
         if info.st_mode & 0o077:
             raise SystemExit(
                 f"{TOKEN_FILE} is accessible by other users; run: chmod 600 {TOKEN_FILE}"
             )
+        if info.st_size > MAX_TOKEN_BYTES:
+            raise SystemExit("token file is unexpectedly large")
         raw = os.read(fd, MAX_TOKEN_BYTES + 1)
     finally:
         os.close(fd)
@@ -169,15 +184,31 @@ def read_token() -> str:
 
 
 def write_token(token: str) -> None:
+    if len(token.encode()) > MAX_TOKEN_BYTES:
+        raise SystemExit("token is unexpectedly large")
     if CONFIG_DIR.is_symlink():
         raise SystemExit(f"refusing symlinked config directory: {CONFIG_DIR}")
     CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(CONFIG_DIR, 0o700)
+
+    try:
+        before = os.stat(TOKEN_FILE, follow_symlinks=False)
+    except FileNotFoundError:
+        before = None
+    except OSError as exc:
+        raise SystemExit(f"Cannot inspect {TOKEN_FILE}: {exc}")
+    if before is not None and not stat.S_ISREG(before.st_mode):
+        raise SystemExit(f"refusing to write token to a nonregular file: {TOKEN_FILE}")
+
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+    for name in ("O_NOFOLLOW", "O_NONBLOCK"):
+        if hasattr(os, name):
+            flags |= getattr(os, name)
     fd = os.open(TOKEN_FILE, flags, 0o600)
     try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SystemExit(f"refusing to write token to a nonregular file: {TOKEN_FILE}")
         os.write(fd, token.encode())
         os.fchmod(fd, 0o600)
     finally:
